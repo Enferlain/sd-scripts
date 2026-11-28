@@ -407,6 +407,38 @@ review checked line by line against the trainer. Rerun with
 (add `--check` to compare without writing); a run takes about a minute and a
 half, most of it loading the base model.
 
+### Attention kernels (2026-11-28)
+
+The baseline's attention is not "xformers" in any sense that carries over.
+Its xformers 0.0.35 on Windows dispatched every SDXL attention shape to
+PyTorch's CUTLASS memory-efficient kernel (`cutlassF-pt` / `cutlassB-pt`),
+because Windows' torch 2.11 build has no FlashAttention. In this environment
+both SDPA and xformers 0.0.36 (with its kernel package mslk 1.4.0, which has
+a free-threaded build) pick PyTorch's FlashAttention-2. xformers loads with
+the GIL off and runs without Triton.
+
+The new system's window test (`tests/unit/training_core/test_sdxl_window.py`,
+comparison mode: 50 steps, nondeterministic, RTX 3090, unlocked at 85-90
+TFLOPS), with the UNet's attention call swapped in its process, three process
+runs each in alternating order:
+
+| Attention | Seconds per step, median (range) | Peak allocated |
+| --- | --- | --- |
+| SDPA, FlashAttention-2 (the new UNet's call) | 1.308 (1.305-1.368) | 16,565 MB |
+| xformers 0.0.36, its default (FlashAttention-2) | 1.453 (1.382-1.479) | 16,566 MB |
+| xformers forced to CUTLASS (the baseline's kernel) | 1.466 (1.458-1.476) | 16,565 MB |
+| Baseline, Windows, xformers to CUTLASS (unlock state unknown) | 1.257 (1.249-1.441) | 15,743 MB |
+
+xformers' default gives SDPA's first-step loss exactly, since it calls the
+same kernel, but costs 250-355 µs of host time per call against SDPA's 55-75
+µs, so the UNet's small attention calls (cross-attention over 77 tokens, the
+1024-token level) become host-bound: forward and backward 1.3 ms against
+0.6 ms. CUTLASS takes 8.55 ms against FlashAttention-2's 3.77 ms on the
+4096-token self-attention. Peak memory is the same with every kernel, so
+attention does not explain the 0.8 GB above the baseline, nor the remaining
+time gap. An earlier SDPA reading of 1.42 s/step (2026-11-27) was a slow one;
+the same test gives 1.31 here.
+
 ### GPU state
 
 Both cards can carry a volatile tensor-rate unlock (applied before the OS
