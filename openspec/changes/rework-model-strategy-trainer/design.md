@@ -3677,7 +3677,7 @@ through them and never select behavior by operation name, fixture or case.
 | Definitions | Operations and types, each with region, flow, resource, realization and decision contracts (D14) | Training units, windows and advancement; data production and filtering; model invocation and views |
 | Owners | Resource owners that realize the access modes (snapshot, protected live read, owner update, grant) with versions and evidence, and may attach setups to the leases they grant (below) | The run authority for participants, whose routes carry their realizations' setups, such as precision and module mode; Trainer optimization for units, whose advancement updates their members' weights through update leases on them; producers for their cursors and policies |
 | Implementations | Selected code, each piece declaring its inputs, outputs, effects, concurrency safety and completion, and which inputs propagate a named relation into which outputs (below) | Family conditioning and denoiser calls, objectives, codecs, serializers |
-| Devices | Execution context and physical completion for one backend, what it offers and knows of the device's capacity, and the copies of owners' device storage | Host execution; one adapter per PyTorch backend on a shared base, CUDA first; the project's own backend |
+| Devices | Execution context and physical completion for one backend, what it offers and knows of the device's capacity, the copies of owners' device storage, and the physical identity of storage on every device the backend uses, the host's included, which tells when two objects share backing storage (D19) | Host execution; one adapter per PyTorch backend on a shared base, CUDA first; the project's own backend |
 
 An owner's versions advance through the runtime. After each call whose
 declaration says it updates through a lease, the runtime tells that lease,
@@ -5127,6 +5127,17 @@ observers (D8).
   readers, writers and reservations as an owner update does. The run
   authority also refuses to publish over a lease it still has outstanding,
   so a publication that bypasses the runtime fails instead of racing a use.
+  While an executable run executes, two rules hold. What may change is only
+  what the accepted arrangement declares: a declared transition, or the
+  refresh or re-preparation a route's declared refresh rule calls for; a
+  change the strategy does not declare is refused. How it enters is only
+  through that path, as an exclusive use, so no publication races a use.
+  Until the path exists (`tasks.md` 27.1, or section 29 if its resource
+  management needs re-preparation during a run), nothing publishes while a
+  run executes, declared refreshes included; tests drive the authority's
+  transitions directly, outside execution. A participant's device storage
+  leaving the device between uses is the runtime's movement of storage, not
+  a change to the records (D15), and is not affected.
 - **Withdrawal.** Each owner's section can withdraw the realizations that
   depend on changed revisions without fallible work. An authority transition
   and the withdrawals it causes therefore publish in one generation, and
@@ -5143,10 +5154,18 @@ observers (D8).
   restoration.
 - **Concurrency.** Each section has one writer, published sections never
   change in place, and the swap is a single store. Correctness therefore does
-  not depend on the GIL. The types hold live objects without importing Torch;
-  Torch-specific evidence and evaluators live with the definitions that need
-  them (D15). An owner never reads or copies device storage itself; the
-  runtime queues those copies on the device's stream (D15).
+  not depend on the GIL. The types hold live objects without importing Torch.
+  Facts about a loaded object come from three places, and none of them is
+  the authority (D15): a component's implementation says which of its
+  objects are the participant's state, as plain library code with nothing of
+  the IR system in it; the device adapter says which backing storage every
+  tensor reachable from the bound object physically occupies, as Torch-free
+  values; and the check that a loaded object matches its
+  component's declaration is plain library code, selected together with the
+  materializer when the run is composed. The materialization attempt
+  records what they return as evidence, and the authority judges it. An
+  owner never reads or copies device storage itself; the runtime queues
+  those copies on the device's stream (D15).
 
 #### The run authority's records
 
@@ -5154,14 +5173,14 @@ observers (D8).
 | --- | --- |
 | `Participant` | The authority's record: reference and authored address, declaration, lifecycle (declared, bound or retired), binding, routes, views and lineage |
 | `Binding` | A participant's bound state: the loaded object, its binding revision and the evidence it was accepted with |
-| `Route` | A named way to call the participant, such as `normal` or a route that a capability needs: its current prepared callable, route revision, dependencies and refresh rule. Its dependencies include participants that act inside this one through a relationship, and an access through the route covers them (D16) |
+| `Route` | A named way to call the participant, such as `normal` or a route that a capability needs: its current prepared callable, route revision, dependencies and refresh rule. Its dependencies include participants that act inside this one through a relationship, and an access through the route covers them (D16; Protection through a route, below) |
 | `View` | A typed, revision-pinned look at one participant that is not a route: original, unwrapped, inspection, metadata or artifact |
 | `Relationship` | Reference and address, endpoints, kind, operational state, revision and history. It changes independently of its endpoints |
 | `TargetRef` | A reference into a participant's structure: the participant, the selected component, module or parameter substructure, its public selector and any declared component provenance. It holds no live object (`optimization-target-refs`). Where `expand-model-metadata-identity-and-structure` has resolved them, it also carries optional catalog and structural path associations, which never replace the semantic identity. Optimization, PEFT targeting and persistence share it, and sharing it makes none of them the owner of targeting (D12) |
 | `Obligations` | The obligation set at its revision. Each entry names its subject, the readiness checkpoint at which it must first be fulfilled, the evidence kind it needs, its evaluator and the strategy location it came from (`training-contract`). The run authority judges the obligations of participants and relationships, the owner of any other resource judges that resource's, and the IR runtime judges lifecycles |
 | Authority section | The authority's part of a generation: these records at one authority revision. The specs call it the authority snapshot |
 
-Four details follow from D6 and D7:
+Five details follow from D6 and D7:
 
 - "Binding" means only the bound state (D16). D6's one current binding per
   participant/route pair is one current prepared callable per route over the
@@ -5174,6 +5193,64 @@ Four details follow from D6 and D7:
   candidate.
 - Lineage records succession, merge or fold, and initialization from another
   run's artifact, separately from identity.
+- A participant's storage is its own. A participant is the identity of its
+  state: its versions, its protection, its in-place preparation and its
+  leaving the device all assume that no other participant's objects share
+  its backing storage, on any device. Two participants over shared storage
+  would be one state under two identities, so the authority refuses a
+  materialization or bound-state replacement whose storage shares backing
+  storage with another participant's, and the refusal names the declared
+  ways to share state: one participant with several routes or views, a
+  relationship through which one participant acts inside another, or the
+  shared part as its own participant that both use (D18). Storage shared
+  within one participant, such as tied weights, is that participant's own.
+  Reaching storage is not owning it: the authority sorts each storage
+  reachable from a bound object into the participant's own (in its state
+  listing), another participant's reached through a declared relationship
+  through which one acts inside the other, as a host and its injected
+  adapter reach each other's tensors, which is access and covered by
+  protection through the route, or neither, which is an undeclared alias
+  and refused. Two participants' own storage overlapping is refused as
+  shared ownership. A case that none of these can express would change what a participant's
+  identity means, and is settled in the design, not added as a relationship
+  kind.
+
+#### Protection through a route
+
+An access through a route covers the participants that act inside it
+through a relationship (the `Route` record's dependencies). Which ones it
+covers is a fact of the prepared route, not of the strategy alone: it
+depends on the relationship's kind, on its current operational state and
+on the route, so a route that bypasses an adapter does not cover it. Each
+layer does one part:
+
+- **Verification** computes, from the declared relationships, every
+  participant an access through each route could cover. It uses that bound
+  to find what would conflict, such as an activity that holds a protected
+  lease through `@unet`'s route and then updates `@lora`, which would wait on
+  itself, and refuses it before the run. Before relationship states can
+  change during a run (`tasks.md` 27.1), the bound comes from the declared
+  starting states and is exact. With transitions, verification reasons per
+  stage from the declared transitions; the bound is a check, never the
+  definition of coverage, and must not refuse arrangements whose
+  relationship states exclude each other.
+- **The authority** grants a lease through a route together with what the
+  prepared route covers, each covered participant at its version, all from
+  the lease's own generation. It refuses to publish a prepared route whose
+  coverage exceeds what the declared relationships permit.
+- **The runtime** protects the whole coverage as one admission with the
+  access's other leases, records the covered versions with the access's
+  results as their provenance, keeps the protection while a retained result
+  or a delayed backward keeps the lease and until the work is physically
+  complete, and holds the covered versions in request-time reservations and
+  snapshots, so a request made at step N reads the adapter's state at step N
+  too. A participant both named in an access and covered by one of its
+  routes is protected once, in the stronger of the two modes. The reference
+  semantics state the same rules.
+
+A relationship transition changes coverage only by publishing, which waits
+for outstanding leases through the affected routes, so a grant's coverage
+never races a change to it.
 
 #### Changing the records
 
@@ -5194,7 +5271,7 @@ The kinds are a closed set: D6's operations plus D8's withdrawal.
 | Bound-state replacement | Installs a new binding that still fulfills the participant's accepted meaning; otherwise the participant is retired and a successor incarnation is declared at an address the strategy declares |
 | Route rebinding | Installs a route's new prepared callable |
 | Relationship transition | Changes a relationship's operational state |
-| Arrangement amendment | Applies a change the accepted strategy declares as a `transition`, such as retiring participants and declaring their successors together. It brings the obligations that fulfillment derived for that change into force in the same transition and never derives new ones (D17) |
+| Arrangement amendment | Applies a change the accepted strategy declares as a `transition`, such as retiring participants and declaring their successors together. It brings the obligations that fulfillment derived for that change into force in the same transition and never derives new ones (D17). The accepted run's record of each declared change and its obligations comes with the `transition` word (`tasks.md` 27.1), and this kind with it; the revision, invalidation and all-or-nothing publication it uses are built with the other kinds |
 | Merge or fold | Folds one participant's state or effect into another, with lineage and optional retirement |
 | Retirement | Ends current use of a participant or relationship; its reference and history remain |
 | Withdrawal | Withdraws guarantees before destructive work, under the attempt's own identity (D8) |
@@ -5293,6 +5370,9 @@ restoration incomplete, and it never becomes a new run
 | Destructive work withdraws guarantees first, and older candidates cannot restore them (D8) | The withdrawal transition, and results bound to their attempt's basis |
 | Inseparable groups are prepared whole and evicted together (D8) | Training's contribution to a preparation request covers every overlapped group; retiring a member withdraws the whole group |
 | Exact restoration keeps identities, and missing facts leave it incomplete (`run-participant-state`) | The authority's cut state; restoration re-materializes under the same references |
+| One identity per state (D6) | The device adapter's storage identity in materialization evidence; the authority sorts reachable storage into own, reached through a declared relationship, or an undeclared alias, refuses aliases and overlapping own storage, and names the declared ways to share state |
+| An access covers what acts inside the route it uses, and results record what they read (D16) | The authority grants a lease with the prepared route's coverage at its versions; the runtime protects all of it as one admission and records the versions as provenance; verification checks conflicts against the declared bound |
+| A run makes only the changes its strategy declares (D17) | While a run executes, the authority publishes only what the arrangement declares (declared transitions and refresh rules), and only through the runtime's `transition` path |
 
 ### D20. Optimization types
 
