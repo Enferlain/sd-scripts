@@ -23,14 +23,18 @@ Publishing a result does not establish readiness: the host checks the
 readiness checkpoint once every attempt it needs has published (D17).
 
 In-place preparation changes the participants it requires in place, such as
-setting trainability or turning on gradient checkpointing. Before a
-participant's first route or view is published, and while no lease on it is
-out, it has nothing to withdraw, and only then is it offered: in-place work
-that first withdraws routes, views and leases comes with the second pass of
-section 15 (D19). The authority checks at publication that no lease was
-taken on those participants while the work ran. An attempt that fails after
-changing a participant in place leaves the change, which the next attempt
-makes again; nothing published relied on the participant yet.
+setting trainability, turning on gradient checkpointing or sharding. It is
+a destructive attempt with its own identity (D8): it registers its work with
+the authority, then withdraws the routes and views of every participant it
+changes that has them, in a publication of its own, and continues from the
+generation that publication installed, so withdrawing does not make its own
+result stale while every result derived before stays stale. A participant
+with a lease out is refused, since a lease is never revoked; before a
+participant's first route there is nothing to withdraw. The authority
+checks at publication that no lease was taken on those participants while
+the work ran. An attempt that fails leaves what it withdrew withdrawn,
+naming the participants that need a preparation to re-establish them; it
+never advertises the old routes again.
 """
 
 from dataclasses import dataclass
@@ -41,7 +45,7 @@ from library.runstate.authority.authority import RunAuthority
 from library.iro.evidence import CodeEvidence, SourceEvidence, setup_evidence
 from library.runstate.authority.records import ParticipantRef
 from library.runstate.authority.section import AUTHORITY, AuthoritySection
-from library.runstate.authority.transitions import Prepared, Published, Rejected, RouteRebinding
+from library.runstate.authority.transitions import Prepared, Published, Rejected, RouteRebinding, Withdrawal
 from library.runstate.generation import Publication, Section
 from library.runstate.owners import Attempt, AttemptRef, Dependencies, Mutation, Refused, Stale
 from library.runstate.projections import Preparation
@@ -98,8 +102,16 @@ class PreparationResult:
 class PreparationAttempt:
     """One coherent preparation job, derived from one generation; :meth:`derive` makes one."""
 
-    def __init__(self, authority: RunAuthority, request: PreparationRequest, attempt: Attempt, projection: Preparation):
+    def __init__(
+        self,
+        authority: RunAuthority,
+        request: PreparationRequest,
+        attempt: Attempt,
+        projection: Preparation,
+        withdrew: tuple[ParticipantRef, ...] = (),
+    ):
         self.authority, self.request, self.attempt, self.projection = authority, request, attempt, projection
+        self.withdrew = withdrew
 
     @classmethod
     def derive(cls, authority: RunAuthority, request: PreparationRequest) -> PreparationAttempt | Rejected:
@@ -121,32 +133,82 @@ class PreparationAttempt:
         if reasons:
             return Rejected(tuple(reasons))
         attempt = authority.generations.attempt(authority.obligations.revision, request.mutation, generation)
+        withdrew: tuple[ParticipantRef, ...] = ()
         if request.mutation == Mutation.IN_PLACE:
             refused = authority.begin_in_place(attempt.reference, request.required)
             if refused:
                 return Rejected(refused)
+            # What has routes or views, and what an attempt that ended left withdrawn, which this one takes over.
+            withdrew = tuple(
+                r
+                for r in request.required
+                if section.participants[r].routes or section.participants[r].views or section.participants[r].withdrawn_by is not None
+            )
+            if withdrew:
+                withdrawn = authority.submit((Withdrawal(withdrew),), attempt)
+                if isinstance(withdrawn, Rejected):
+                    authority.end_in_place(attempt.reference)
+                    return withdrawn
+                generation = authority.generations.current
+                if generation.number != withdrawn.generation:  # another publication came first: the attempt's work would be stale
+                    authority.end_in_place(attempt.reference)
+                    names = [f"@{section.participants[r].address}" for r in withdrew]
+                    return Rejected(
+                        (
+                            f"generation {generation.number} was published after this attempt's withdrawal; derive it again",
+                            _remains(names, attempt.reference),
+                        ),
+                        stale=True,
+                    )
+                section = generation.sections[AUTHORITY]
+                assert isinstance(section, AuthoritySection)
+                attempt = Attempt(
+                    attempt.reference, authority.generations.basis(authority.obligations.revision, generation), attempt.mutation
+                )
         projection = Preparation(
             generation.number,
             MappingProxyType({reference: section.participants[reference] for reference in request.required}),
             Dependencies(whole=((AUTHORITY, section.revision),)),
         )
-        return cls(authority, request, attempt, projection)
+        return cls(authority, request, attempt, projection, withdrew)
 
     def publish(self, result: PreparationResult) -> Published | Rejected:
-        """Publishes the result's parts together, or nothing, with why; an attempt publishes at most once."""
+        """Publishes the result's parts together, or nothing, with why; an attempt publishes at most once.
+
+        When an in-place attempt that withdrew guarantees does not publish,
+        the reasons name what stays withdrawn.
+        """
         try:
-            return self._publish(result)
+            published = self._publish(result)
         finally:
             if self.attempt.mutation == Mutation.IN_PLACE:
                 self.authority.end_in_place(self.attempt.reference)
+        if isinstance(published, Rejected) and self.withdrew:
+            published = Rejected((*published.reasons, *self._withdrawn()), published.stale)
+        return published
+
+    def abandon(self) -> tuple[str, ...]:
+        """Ends an attempt that will never publish, such as one whose work raised, and says what stays withdrawn.
+
+        An in-place attempt that is not ended keeps its participants under
+        its work, so nothing else may prepare them.
+        """
+        if self.attempt.mutation == Mutation.IN_PLACE:
+            self.authority.end_in_place(self.attempt.reference)
+        return self._withdrawn()
+
+    def _withdrawn(self) -> tuple[str, ...]:
+        if not self.withdrew:
+            return ()
+        return (_remains([f"@{self.projection[reference].address}" for reference in self.withdrew], self.attempt.reference),)
 
     def _conflicting_setups(self, result: PreparationResult) -> list[str]:
         """Setups that claim one name with different code: one name stands for one code in a run (D16).
 
         It compares the routes this result prepares, the routes it keeps, and
         the setups the run records elsewhere, such as the prepared form's.
-        Every route in the record is live: withdrawal, which takes one out,
-        comes with the second pass of section 15.
+        Every route in the record is live: a withdrawal takes its routes out
+        of the record.
         """
         replaced = {(route.participant, route.route) for route in result.routes}
         codes: dict[str, set[SourceEvidence | None]] = {}
@@ -219,7 +281,7 @@ class PreparationAttempt:
             )
         sections: tuple[Section, ...] = tuple(result.contributed)
         revision, invalidated = self.authority.section.revision, ()
-        if transitions:
+        if transitions or self.withdrew:  # an attempt that withdrew also ends its work in the authority's records
             prospective = self.authority.prospective(transitions, self.attempt)
             if isinstance(prospective, Rejected):
                 return prospective
@@ -232,6 +294,14 @@ class PreparationAttempt:
         except Refused as refused:
             return Rejected((str(refused),))
         return Published(generation.number, revision, invalidated)
+
+
+def _remains(names: list[str], attempt: object) -> str:
+    one = len(names) == 1
+    return (
+        f"{', '.join(names)} {'stays' if one else 'stay'} withdrawn by attempt {attempt} "
+        f"until a preparation re-establishes {'it' if one else 'them'}"
+    )
 
 
 __all__ = ["PreparationAttempt", "PreparationRequest", "PreparationResult", "PreparedRoute"]

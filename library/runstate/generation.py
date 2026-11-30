@@ -17,6 +17,12 @@ stale and never publishes; its dependencies are the whole of every section,
 which is the conservative default (D6). Rank agreement before the swap
 comes with multi-process runs (D15).
 
+While an executable run executes, nothing publishes. A change during a run
+is one the accepted arrangement declares, and it enters through the
+runtime's transition path as an exclusive use that waits for the uses it
+would race (D19); that path comes with `tasks.md` 27.1, so until then every
+publication during execution is refused, whichever owner makes it.
+
 An executable run exists only after publication, once every owner that
 judges obligations finds its readiness checkpoint met (D17). It reads
 through the generation it was realized on and runs once. When its work has
@@ -25,8 +31,8 @@ ended, it asks each judge that checks late to settle, and a reason fails it.
 
 import asyncio
 import threading
-from collections.abc import Iterable, Mapping
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
@@ -92,6 +98,8 @@ class Publication:
     basis: Basis
     sections: tuple[Section, ...]
     attempt: Attempt | None = None
+    withdraws: bool = False
+    """An in-place attempt's first publication, which withdraws the guarantees its work affects before the work (D8)."""
 
 
 class Generations:
@@ -108,6 +116,24 @@ class Generations:
         self._owners: dict[str, Publishes] = {}
         self._lock = threading.Lock()
         self._attempts = Mint(AttemptRef, run)
+        self._executing = 0
+
+    @contextmanager
+    def executing(self, generation: int) -> Generator[None]:
+        """While a run realized on ``generation`` executes: every publication is refused until the runtime's transition path exists (D19).
+
+        The generation is checked under the same lock that starts refusing,
+        so no publication lands between the check and the run.
+        """
+        with self._lock:
+            if self._current.number != generation:
+                raise Stale(f"realized on generation {generation}, and generation {self._current.number} is current")
+            self._executing += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._executing -= 1
 
     @property
     def current(self) -> Generation:
@@ -133,6 +159,11 @@ class Generations:
     def publish(self, publication: Publication) -> Generation:
         """Installs the publication's sections as the next generation, or raises :class:`Refused` and changes nothing."""
         with self._lock:
+            if self._executing:
+                raise Refused(
+                    "a run is executing; a change during a run enters through the runtime's transition path, "
+                    "which comes with tasks.md 27.1, so nothing publishes until the run ends (D19)"
+                )
             current = self._current
             if publication.basis.generation != current.number:
                 raise Stale(f"built from generation {publication.basis.generation}, and generation {current.number} is current")
@@ -244,10 +275,8 @@ class ExecutableRun:
             if self._executed:
                 raise Refused("an executable run is single-use; realize a new one")
             self._executed = True
-        current = self.generations.current.number
-        if current != self.generation:
-            raise Stale(f"realized on generation {self.generation}, and generation {current} is current")
-        outcome = asyncio.run(self.coordinator.run())
+        with self.generations.executing(self.generation):
+            outcome = asyncio.run(self.coordinator.run())
         self._observe(Fact("run", (), "gil", (gil.state(),)))  # every run reports its actual GIL state (D15)
         for name, device in sorted(self.devices.items()):  # and the device settings it ran with, which a resume applies again (D15)
             settings = getattr(device, "settings", None)

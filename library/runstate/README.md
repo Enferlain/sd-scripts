@@ -70,12 +70,27 @@ usable. Publishing does not establish readiness: the host checks the
 checkpoint once every attempt it needs has published.
 
 In-place preparation changes the participants it requires in place, such as
-setting trainability or turning on gradient checkpointing. It is offered
-only where it has nothing to withdraw: before a participant's first route or
-view, and while no lease on it is out (D19). The authority registers the
-attempt's participants when it is derived, and at publication refuses it if
-any of them was leased meanwhile. In-place work that first withdraws routes,
-views and leases comes with the second pass.
+setting trainability or turning on gradient checkpointing. It is a
+destructive attempt with its own identity (D8, D19). When it is derived, the
+authority registers its participants, refusing any with a lease out, since a
+lease is never revoked. The attempt then withdraws, in a publication of its
+own, the routes and views of each participant that has them, and continues
+from the generation that publication installed; results derived before it
+are stale and never restore what it withdrew. While the work runs, no lease
+is granted on its participants and no other attempt prepares, replaces or
+withdraws them. At publication the authority refuses it if any of them was
+leased meanwhile. An attempt that fails, or is abandoned because its work
+raised, leaves its participants withdrawn and names them; a later
+preparation re-establishes them. Before a participant's first route there
+is nothing to withdraw.
+
+Loading an already bound participant again is a bound-state replacement:
+the reference stays, the binding revision advances, and every route prepared
+from the old binding loses its freshness until preparation replaces it.
+
+While an executable run executes, nothing publishes: a change during a run
+enters through the runtime's transition path, which comes with `tasks.md`
+27.1.
 
 A prepared route may carry what it establishes for each call through it,
 such as training's module mode. A lease through that route establishes it

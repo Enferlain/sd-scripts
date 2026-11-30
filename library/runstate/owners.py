@@ -76,7 +76,12 @@ class Reference:
 class Mint[R: Reference]:
     """Mints one owner's references of one kind, in order: none is ever reused (D19).
 
-    ``after`` continues past the serial numbers a cut restored.
+    ``after`` starts past serials already issued. A restored run must never
+    reissue a serial the run issued before, including after the cut it
+    restores, which a crash may leave unknown; section 24 chooses how, with
+    the cut protocol: a durable high-water mark, or the continuation in each
+    minted reference (D19, Identities across restoration). Until then
+    references are minted only at a run's seed and plan, so none is reused.
     """
 
     def __init__(self, kind: type[R], run: str, after: int = 0):

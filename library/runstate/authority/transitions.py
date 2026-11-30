@@ -6,9 +6,9 @@ evidence. The authority builds the prospective section, checks the expected
 revisions, runs the evaluator of every obligation the change affects, and
 publishes the whole section or nothing.
 
-The kinds are a closed set. This pass realizes declaration, materialization
-and route rebinding, which an initial realization needs; the others come
-with the second pass of section 15, and nothing can propose them before.
+The kinds are a closed set. Arrangement amendment comes with the
+`transition` word (`tasks.md` 27.1), which gives the accepted run its record
+of each declared change; nothing can propose it before.
 Evidence kinds are declared here beside the evaluators that judge them,
 one per kind of obligation the authority judges.
 """
@@ -117,6 +117,8 @@ def judge_lease(obligation: Obligation, participant: Participant, section: Autho
         return f"{name} is used as its {use.view} view; views come with the second pass of section 15"
     if use.mode == AccessMode.SNAPSHOT and updated:
         return f"a snapshot of {name}, which the run updates, needs a copy of its device storage, which comes with the model definitions (section 18)"
+    if participant.withdrawn_by is not None:
+        return f"{name} is withdrawn for in-place work by attempt {participant.withdrawn_by} until a preparation re-establishes it"
     route_name = use.route or NORMAL
     route = participant.routes.get(route_name)
     if route is None:
@@ -164,6 +166,31 @@ class Materialization:
 
 
 @dataclass(frozen=True)
+class BoundStateReplacement:
+    """Installs a new binding that still fulfills the participant's accepted meaning; ``expected`` is the current binding revision.
+
+    The reference stays; the binding revision advances, so routes and views
+    prepared from the old binding lose their freshness. A change of meaning
+    is not a replacement: it retires the participant and declares a
+    successor through an arrangement amendment (D19; `tasks.md` 27.1).
+    """
+
+    target: ParticipantRef
+    value: object
+    expected: int
+    evidence: Materialized | Supplied
+    kind: ClassVar[TransitionKind] = TransitionKind.BOUND_STATE_REPLACEMENT
+
+
+@dataclass(frozen=True)
+class Withdrawal:
+    """Withdraws the participants' routes, views and leases before in-place work, under the in-place attempt's own identity (D8)."""
+
+    targets: tuple[ParticipantRef, ...]
+    kind: ClassVar[TransitionKind] = TransitionKind.WITHDRAWAL
+
+
+@dataclass(frozen=True)
 class RouteRebinding:
     """Installs a route's new prepared callable, with the setups its realization carries; ``expected`` is the route's current revision, or None for a new route."""
 
@@ -177,7 +204,7 @@ class RouteRebinding:
     kind: ClassVar[TransitionKind] = TransitionKind.ROUTE_REBINDING
 
 
-type Transition = Declaration | Materialization | RouteRebinding
+type Transition = Declaration | Materialization | BoundStateReplacement | RouteRebinding | Withdrawal
 
 
 # Results.
@@ -208,6 +235,7 @@ class Rejected:
 
 
 __all__ = [
+    "BoundStateReplacement",
     "Declaration",
     "Materialization",
     "Materialized",
@@ -218,6 +246,7 @@ __all__ = [
     "Supplied",
     "Transition",
     "TransitionKind",
+    "Withdrawal",
     "affected",
     "judge_bound",
     "judge_lease",

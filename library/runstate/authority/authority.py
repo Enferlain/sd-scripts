@@ -40,12 +40,14 @@ from library.iro.evidence import setup_evidence
 from library.runstate.authority.records import NORMAL, Binding, Lifecycle, Participant, ParticipantRef, Route
 from library.runstate.authority.section import AUTHORITY, AuthoritySection
 from library.runstate.authority.transitions import (
+    BoundStateReplacement,
     Declaration,
     Materialization,
     Published,
     Rejected,
     RouteRebinding,
     Transition,
+    Withdrawal,
     affected,
     judge_bound,
     judge_lease,
@@ -183,8 +185,9 @@ class RunAuthority:
         if isinstance(prospective, Rejected):
             return prospective
         section, invalidated = prospective
+        withdraws = any(isinstance(transition, Withdrawal) for transition in transitions)
         try:
-            generation = self.generations.publish(Publication(attempt.basis, (section,), attempt))
+            generation = self.generations.publish(Publication(attempt.basis, (section,), attempt, withdraws))
         except Stale as stale:
             return Rejected((str(stale),), stale=True)
         except Refused as refused:
@@ -206,16 +209,27 @@ class RunAuthority:
             reasons.append(f"the attempt was based on authority revision {based}, and {current.revision if current else None} is current")
         if reasons:
             return Rejected(tuple(reasons), stale=True)
+        if any(isinstance(t, Withdrawal) for t in transitions) and len(transitions) != 1:
+            return Rejected(("a withdrawal publishes alone, before the in-place work it precedes",))
         participants = dict(current.participants) if current is not None else {}
         addresses = dict(current.addresses) if current is not None else {}
+        if attempt.mutation == Mutation.IN_PLACE and not any(isinstance(t, Withdrawal) for t in transitions):
+            # The in-place attempt completes: what it withdrew is no longer under its work, though unprepared until rebound.
+            for reference, participant in participants.items():
+                if participant.withdrawn_by == attempt.reference:
+                    participants[reference] = replace(participant, withdrawn_by=None)
         for transition in transitions:
             match transition:
                 case Declaration():
                     self._declare(transition, participants, addresses, reasons)
                 case Materialization():
                     self._materialize(transition, attempt, participants, reasons)
+                case BoundStateReplacement():
+                    self._replace(transition, attempt, participants, reasons)
                 case RouteRebinding():
                     self._rebind(transition, attempt, participants, reasons)
+                case Withdrawal():
+                    self._withdraw(transition, attempt, participants, reasons)
         section = AuthoritySection(
             current.revision + 1 if current is not None else 1,
             self.run,
@@ -225,7 +239,7 @@ class RunAuthority:
             MappingProxyType(addresses),
         )
         for transition in transitions:
-            if isinstance(transition, Materialization):
+            if isinstance(transition, Materialization | BoundStateReplacement):
                 participant = participants.get(transition.target)
                 if participant is not None:
                     reasons += self._judge(ObligationKind.BOUND, participant, section)
@@ -242,7 +256,9 @@ class RunAuthority:
         if declared is None:
             reasons.append(f"@{transition.address} is not a participant the accepted strategy declares")
         elif transition.address in addresses:
-            reasons.append(f"@{transition.address} is already declared; a successor comes with the second pass of section 15")
+            reasons.append(
+                f"@{transition.address} is already declared; a successor is declared by an arrangement amendment (tasks.md 27.1)"
+            )
         else:
             reference = self._participants()
             participants[reference] = Participant(reference, transition.address, declared)
@@ -254,13 +270,59 @@ class RunAuthority:
             reasons.append(f"{transition.target} is not a participant of this run")
         elif participant.lifecycle != Lifecycle.DECLARED:
             reasons.append(
-                f"@{participant.address} is {participant.lifecycle}; bound-state replacement comes with the second pass of section 15"
+                f"@{participant.address} is {participant.lifecycle}; a bound participant's state is replaced, not materialized again"
             )
         elif transition.evidence.attempt != attempt.reference or transition.evidence.basis != attempt.basis:
             reasons.append(f"@{participant.address}'s evidence comes from another attempt")
         else:
             binding = Binding(transition.value, 1, transition.evidence)
             participants[participant.reference] = replace(participant, lifecycle=Lifecycle.BOUND, binding=binding)
+
+    def _replace(self, transition: BoundStateReplacement, attempt: Attempt, participants: dict, reasons: list[str]) -> None:
+        participant = participants.get(transition.target)
+        if participant is None:
+            reasons.append(f"{transition.target} is not a participant of this run")
+            return
+        name = f"@{participant.address}"
+        if participant.lifecycle != Lifecycle.BOUND or participant.binding is None:
+            reasons.append(
+                f"{name} is {participant.lifecycle}; only a bound participant's state is replaced, a declared one is materialized"
+            )
+        elif self._under_work(participant, attempt):
+            reasons.append(f"{name} is under in-place work by attempt {participant.withdrawn_by}")
+        elif participant.binding.revision != transition.expected:
+            reasons.append(f"{name}'s binding is at revision {participant.binding.revision}, not {transition.expected}")
+        elif transition.evidence.attempt != attempt.reference or transition.evidence.basis != attempt.basis:
+            reasons.append(f"{name}'s evidence comes from another attempt")
+        else:
+            binding = Binding(transition.value, participant.binding.revision + 1, transition.evidence)
+            participants[participant.reference] = replace(participant, binding=binding)
+
+    def _withdraw(self, transition: Withdrawal, attempt: Attempt, participants: dict, reasons: list[str]) -> None:
+        if attempt.mutation != Mutation.IN_PLACE:
+            reasons.append("only an in-place attempt withdraws guarantees, before the work that changes them")
+            return
+        with self._lock:
+            registered = self._in_place.get(attempt.reference)
+        for reference in transition.targets:
+            participant = participants.get(reference)
+            if participant is None:
+                reasons.append(f"{reference} is not a participant of this run")
+            elif registered is None or reference not in registered:
+                reasons.append(f"@{participant.address} is not registered for this attempt's in-place work, so it is not withdrawn for it")
+            elif self._under_work(participant, attempt):
+                reasons.append(f"@{participant.address} is under in-place work by attempt {participant.withdrawn_by}")
+            else:
+                empty = MappingProxyType({})
+                participants[reference] = replace(participant, routes=empty, views=empty, withdrawn_by=attempt.reference)
+
+    def _under_work(self, participant: Participant, attempt: Attempt) -> bool:
+        """Whether another in-place attempt that is still running withdrew the participant for its work."""
+        by = participant.withdrawn_by
+        if by is None or by == attempt.reference:
+            return False
+        with self._lock:
+            return by in self._in_place
 
     def _rebind(self, transition: RouteRebinding, attempt: Attempt, participants: dict, reasons: list[str]) -> None:
         participant = participants.get(transition.target)
@@ -270,6 +332,9 @@ class RunAuthority:
         name = f"@{participant.address}"
         if participant.binding is None:
             reasons.append(f"{name} is not bound, so it has no routes")
+            return
+        if self._under_work(participant, attempt):
+            reasons.append(f"{name} is under in-place work by attempt {participant.withdrawn_by}, which re-establishes its routes")
             return
         existing = participant.routes.get(transition.route)
         if (existing.revision if existing is not None else None) != transition.expected:
@@ -297,7 +362,7 @@ class RunAuthority:
             tuple(setup_evidence(s) for s in (*((transition.setup,) if transition.setup else ()), *transition.call_setups)),
         )
         routes = {**participant.routes, transition.route: route}
-        participants[participant.reference] = replace(participant, routes=MappingProxyType(routes))
+        participants[participant.reference] = replace(participant, routes=MappingProxyType(routes), withdrawn_by=None)
 
     def _judge(self, kind: ObligationKind, participant: Participant, section: AuthoritySection, *, route: str | None = None) -> list[str]:
         reasons = []
@@ -339,15 +404,15 @@ class RunAuthority:
     # In-place work.
 
     def begin_in_place(self, attempt: AttemptRef, participants: Sequence[ParticipantRef]) -> tuple[str, ...]:
-        """Registers in-place work on the participants, or says why there is something to withdraw first (D8, D19).
+        """Registers in-place work on the participants, or says why it cannot start now (D8, D19).
 
-        Before a participant's first route or view is published, and while no
-        lease on it is out, in-place work has nothing to withdraw, such as
-        setting trainability or turning on gradient checkpointing. Withdrawal
-        comes with the second pass of section 15, so in-place work on a
-        participant that has a route or view is refused. When the work
-        publishes, :meth:`admit` checks that no lease was taken on these
-        participants meanwhile.
+        A participant with a published route or view has its guarantees
+        withdrawn first, by the attempt's :class:`Withdrawal`; one without has
+        nothing to withdraw, as before its first route, when setting
+        trainability or turning on gradient checkpointing. A lease that is out
+        is never revoked: the work waits until it is released, so the
+        attempt is refused now. When the work publishes, :meth:`admit` checks
+        that no lease was taken on these participants meanwhile.
         """
         with self._lock:
             section = self.section
@@ -358,13 +423,10 @@ class RunAuthority:
                     reasons.append(f"{reference} is not a participant of this run")
                     continue
                 name = f"@{participant.address}"
-                if participant.routes or participant.views:
-                    reasons.append(
-                        f"{name} has a published route or view, which in-place work first withdraws; "
-                        "withdrawal comes with the second pass of section 15"
-                    )
+                if participant.withdrawn_by is not None and participant.withdrawn_by in self._in_place:
+                    reasons.append(f"{name} is under in-place work by attempt {participant.withdrawn_by}")
                 if self._outstanding.get(reference):
-                    reasons.append(f"{name} has a lease out, which in-place work first withdraws")
+                    reasons.append(f"{name} has a lease out, which in-place work waits for")
             if not reasons:
                 self._in_place[attempt] = {reference: self._granted.get(reference, 0) for reference in participants}
             return tuple(reasons)
@@ -397,7 +459,7 @@ class RunAuthority:
                         )
             attempt = publication.attempt
             if attempt is not None and attempt.mutation == Mutation.IN_PLACE:
-                held = self._in_place.pop(attempt.reference, None)
+                held = self._in_place.get(attempt.reference) if publication.withdraws else self._in_place.pop(attempt.reference, None)
                 if held is None:
                     raise Refused("in-place work publishes only from an attempt that registered its participants with the authority")
                 for reference, granted in held.items():
@@ -405,7 +467,7 @@ class RunAuthority:
                     name = f"@{before.address}" if before is not None else str(reference)
                     if self._outstanding.get(reference) or self._granted.get(reference, 0) != granted:
                         raise Refused(f"{name} was leased while in-place work on it ran")
-                    if before is not None and (before.routes or before.views):
+                    if not publication.withdraws and before is not None and (before.routes or before.views):
                         raise Refused(f"{name} gained a route or view while in-place work on it ran")
             yield
 
@@ -448,6 +510,10 @@ class RunAuthority:
         reference = participant.reference
         name = f"@{participant.address}"
         numeric = self._numeric.get(reference, 0)
+        if participant.withdrawn_by is not None:
+            raise Unavailable(
+                f"{name} is withdrawn for in-place work by attempt {participant.withdrawn_by} until a preparation re-establishes it"
+            )
         if use.mode == AccessMode.GRANT:
             raise Unavailable(f"{name} is used through a grant; grants come with the second pass of section 16")
         if use.view is not None:

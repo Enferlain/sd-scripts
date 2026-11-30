@@ -21,6 +21,7 @@ from library.runstate.authority import (
     MaterializationAttempt,
     Materialization,
     Materialized,
+    BoundStateReplacement,
     Prepared,
     Published,
     Rejected,
@@ -29,6 +30,7 @@ from library.runstate.authority import (
     Supplied,
     Unavailable,
 )
+from library.runstate.generation import ExecutableRun
 from library.runstate.owners import Refused, Version
 from library.runstate.projections import Execution
 from tests.unit.iro.accepted_runs import accepted_run
@@ -503,3 +505,91 @@ def test_settings_that_differ_only_in_type_are_different_and_must_match_the_decl
     authority = RunAuthority.seed(accepted_run(SETTINGS))
     result = MaterializationAttempt(authority, ["m"], installed={"load_one": wrong_type}, device=Host()).run()
     assert isinstance(result, Rejected) and "setting 1 is str, and @load_one declares int" in str(result)
+
+
+# Bound-state replacement.
+
+
+def test_loading_a_bound_participant_again_replaces_its_state_and_withdraws_what_was_prepared_from_it() -> None:
+    authority = routed()
+    m = authority.section.at("m")
+    assert m.binding is not None and m.binding.revision == 1
+    result = MaterializationAttempt(authority, ["m", "k"], installed=INSTALLED, device=Host()).run()
+    assert isinstance(result, Published), result
+    assert set(result.invalidated) == {"@m route normal", "@k route normal"}
+    replaced = authority.section.at("m")
+    assert replaced.reference == m.reference, "a replacement keeps the incarnation"
+    assert replaced.binding is not None and replaced.binding.revision == 2 and replaced.binding.value is not m.binding.value
+    assert any("@m's normal route was prepared from an earlier binding" in reason for reason in authority.readiness(CORE_EXECUTION))
+    with pytest.raises(Unavailable, match="prepared from an earlier binding"):
+        authority.lease([Use("m", AccessMode.PROTECTED_CURRENT, VersionSelection.CURRENT_AT_START)])
+    attempt = authority.attempt()
+    rebound = []
+    for name in ("m", "k"):
+        participant = authority.section.at(name)
+        assert participant.binding is not None
+        prepared = Prepared(attempt.reference, attempt.basis, participant.binding.revision)
+        rebound.append(RouteRebinding(participant.reference, NORMAL, participant.binding.value, 1, prepared))
+    assert isinstance(authority.submit(rebound, attempt), Published)
+    assert authority.readiness(CORE_EXECUTION) == ()
+    assert authority.current("m").lineage == "2", "versions from either side of a replacement are incomparable"
+
+
+def test_a_replacement_is_judged_like_a_materialization_and_checks_the_revision_it_replaces() -> None:
+    authority = routed()
+    m = authority.section.at("m")
+    attempt = authority.attempt()
+    wrong = Materialized(attempt.reference, attempt.basis, "other", implementation_evidence("load", load))
+    result = authority.submit((BoundStateReplacement(m.reference, Box(9), 1, wrong),), attempt)
+    assert isinstance(result, Rejected) and "@m is materialized by @load" in str(result)
+    attempt = authority.attempt()
+    evidence = Materialized(attempt.reference, attempt.basis, "load", implementation_evidence("load", load))
+    result = authority.submit((BoundStateReplacement(m.reference, Box(9), 7, evidence),), attempt)
+    assert isinstance(result, Rejected) and "@m's binding is at revision 1, not 7" in str(result)
+    declared = seeded()
+    result = declared.submit((BoundStateReplacement(declared.section.at("m").reference, Box(9), 1, evidence),))
+    assert isinstance(result, Rejected) and "only a bound participant's state is replaced" in str(result)
+
+
+def test_a_replacement_waits_for_a_lease_that_is_out() -> None:
+    authority = routed()
+    (lease,) = authority.lease([Use("m", AccessMode.PROTECTED_CURRENT, VersionSelection.CURRENT_AT_START)])
+    result = MaterializationAttempt(authority, ["m", "k"], installed=INSTALLED, device=Host()).run()
+    assert isinstance(result, Rejected) and "@m has a lease out" in str(result)
+    lease.release()
+
+
+# Nothing publishes while a run executes.
+
+
+RUNNING: list[RunAuthority] = []
+DURING: list[object] = []
+
+
+@implementation(inputs=("protected_current lease",), name="look")
+def look_and_publish(box):
+    authority = RUNNING[0]
+    DURING.append(authority.submit((), authority.attempt()))
+
+
+def test_nothing_publishes_while_a_run_executes_until_the_runtimes_transition_path_exists() -> None:
+    installed = {**INSTALLED, "look": look_and_publish}
+    run = accepted_run(STRATEGY, installed=installed)
+    authority = routed(materialized(RunAuthority.seed(run)))
+    prepared = prepare(cold_load(run, installed=installed), installed, Target())
+    execution = Execution(authority)
+    executable = ExecutableRun(
+        authority.generations,
+        prepared,
+        dict.fromkeys(execution.resources(), execution),
+        installed,
+        {"host": Host()},
+        {"authority": authority},
+    )
+    RUNNING[:], DURING[:] = [authority], []
+    before = authority.generations.current.number
+    outcome = executable.execute()
+    assert outcome.status == "succeeded", outcome.error
+    assert DURING and all(isinstance(result, Rejected) and "a run is executing" in str(result) for result in DURING)
+    assert authority.generations.current.number == before
+    assert isinstance(authority.submit((), authority.attempt()), Published), "once the run ends, publications install again"

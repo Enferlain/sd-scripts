@@ -10,6 +10,18 @@ Rules:
 - Keep proper track of days for where entries should go
 - Be concise but mention all changes without necessarily detailing each one
 
+## [2026-11-30]
+
+### Added
+
+- **Withdrawal and destructive in-place preparation (D8, D19; section 15, second pass)** — an in-place preparation attempt registers its participants with the run authority, refusing any with a lease out (a lease is never revoked), withdraws the routes and views of those that have them in a publication of its own (`Withdrawal`, published alone and only over registered participants), and continues from the generation that withdrawal installed, so its own result is not stale while every result derived before stays stale and never restores what it withdrew. While the work runs (`Participant.withdrawn_by`), no lease is granted on the participant, owner updates included, and no other attempt prepares, replaces or withdraws it. An attempt that fails, or is abandoned because its work raised (`PreparationAttempt.abandon`, which training preparation now uses and adds to the raised exception), leaves its participants withdrawn and names them; a later preparation, in place or not, re-establishes them, and an in-place one takes over what an ended attempt left withdrawn.
+- **Bound-state replacement (D19)** — `BoundStateReplacement`: loading an already bound participant again (`MaterializationAttempt`) keeps its reference and advances its binding revision, so routes prepared from the old binding lose their freshness and are reported invalidated; it is judged like a materialization, checks the binding revision it replaces and waits for leases that are out. A change of meaning, which retires the participant and declares a successor, comes with arrangement amendments (task 27.1).
+- **Nothing publishes while a run executes (D19)** — `Generations.executing(generation)` wraps `ExecutableRun.execute`: it refuses a run whose generation another publication replaced, checked under the same lock that starts refusing, and every publication during the run, whichever owner makes it, until the runtime's transition path exists (task 27.1); it ends with the run however the run ends.
+
+### Changed
+
+- `Mint` documents that a restored run must never reissue a serial, which section 24 settles with the cut protocol.
+
 ## [2026-11-27]
 
 ### Added

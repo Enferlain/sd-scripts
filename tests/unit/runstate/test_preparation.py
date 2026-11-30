@@ -5,14 +5,16 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+import pytest
+
 from library.iro.operation_contracts import AccessMode, VersionSelection
 from library.iro.seams import Use
 from library.iro.verify import CORE_EXECUTION
-from library.runstate.authority import NORMAL, AuthoritySection, Prepared, Published, Rejected, RouteRebinding
+from library.runstate.authority import NORMAL, AuthoritySection, Prepared, Published, Rejected, RouteRebinding, Unavailable, Withdrawal
 from library.iro.evidence import CodeEvidence, SourceEvidence, setup_evidence
 from library.runstate.authority.records import ParticipantRef
 from library.runstate.generation import Publication
-from library.runstate.owners import Mutation, Refused
+from library.runstate.owners import Mutation, Refused, Stale
 from library.runstate.preparation import PreparationAttempt, PreparationRequest, PreparationResult, PreparedRoute
 from tests.unit.runstate.test_authority import Box, materialized, routed, seeded
 
@@ -280,14 +282,83 @@ def test_in_place_work_before_the_first_route_has_nothing_to_withdraw_and_publis
     assert authority.section.at("m").routes[NORMAL].callable == ("prepared", binding.value)
 
 
-def test_in_place_work_after_a_route_is_published_waits_for_withdrawal() -> None:
-    authority = materialized()
+def routed_by_preparation(authority) -> None:
     attempt = derived(authority, every_normal_route(authority))
     assert isinstance(attempt.publish(PreparationResult(attempt.attempt.reference, prepared_routes(attempt))), Published)
+
+
+def test_in_place_work_after_a_route_is_published_withdraws_it_first_under_its_own_identity() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    older = derived(authority, PreparationRequest(routes=((refs(authority, "k")[0], NORMAL),)))  # derived before the withdrawal
+    before = authority.generations.current.number
+    attempt = in_place(authority, "m")
+    m = authority.section.at("m")
+    assert authority.generations.current.number == before + 1, "the withdrawal published a generation of its own"
+    assert not m.routes and m.withdrawn_by == attempt.attempt.reference
+    assert attempt.attempt.basis.generation == before + 1, "the attempt continues from its own withdrawal, so it is not stale"
+    with pytest.raises(Unavailable, match="@m is withdrawn for in-place work"):
+        authority.lease([Use("m", AccessMode.PROTECTED_CURRENT, VersionSelection.CURRENT_AT_START)])
+    with pytest.raises(Unavailable, match="@m is withdrawn for in-place work"):
+        authority.lease([Use("m", AccessMode.OWNER_UPDATE, VersionSelection.OWNER_PROTOCOL)])
+    assert any("@m is withdrawn for in-place work" in reason for reason in authority.readiness(CORE_EXECUTION))
+    stale = older.publish(PreparationResult(older.attempt.reference, prepared_routes(older)))
+    assert isinstance(stale, Rejected) and stale.stale, "a result derived before the withdrawal never restores what it withdrew"
+    assert not authority.section.at("m").routes and authority.section.at("m").withdrawn_by == attempt.attempt.reference
+    assert isinstance(attempt.publish(PreparationResult(attempt.attempt.reference, prepared_routes(attempt))), Published)
+    m = authority.section.at("m")
+    assert m.withdrawn_by is None and NORMAL in m.routes
+    assert authority.readiness(CORE_EXECUTION) == ()
+
+
+def test_a_failed_in_place_attempt_leaves_what_it_withdrew_withdrawn_and_names_it() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    attempt = in_place(authority, "m")
+    result = attempt.publish(PreparationResult(attempt.attempt.reference, failures=("the work failed",)))
+    assert isinstance(result, Rejected)
+    assert "@m stays withdrawn by attempt" in str(result) and "until a preparation re-establishes it" in str(result)
+    assert not authority.section.at("m").routes, "the old route is never advertised again"
+    with pytest.raises(Unavailable, match="@m is withdrawn"):
+        authority.lease([Use("m", AccessMode.PROTECTED_CURRENT, VersionSelection.CURRENT_AT_START)])
+    recovery = derived(authority, PreparationRequest(routes=((refs(authority, "m")[0], NORMAL),)))
+    assert isinstance(recovery.publish(PreparationResult(recovery.attempt.reference, prepared_routes(recovery))), Published)
+    assert authority.section.at("m").withdrawn_by is None and authority.readiness(CORE_EXECUTION) == ()
+
+
+def test_while_in_place_work_runs_no_other_attempt_prepares_replaces_or_withdraws_its_participant() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    attempt = in_place(authority, "m")
+    other = derived(authority, PreparationRequest(routes=((refs(authority, "m")[0], NORMAL),)))
+    result = other.publish(PreparationResult(other.attempt.reference, prepared_routes(other)))
+    assert isinstance(result, Rejected) and "@m is under in-place work by attempt" in str(result)
+    refused = PreparationAttempt.derive(
+        authority, PreparationRequest(routes=((refs(authority, "m")[0], NORMAL),), mutation=Mutation.IN_PLACE)
+    )
+    assert isinstance(refused, Rejected) and "@m is under in-place work by attempt" in str(refused)
+    attempt.publish(PreparationResult(attempt.attempt.reference, prepared_routes(attempt)))
+
+
+def test_in_place_work_waits_for_a_lease_that_is_out_instead_of_revoking_it() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    (lease,) = authority.lease([Use("m", AccessMode.PROTECTED_CURRENT, VersionSelection.CURRENT_AT_START)])
     result = PreparationAttempt.derive(
         authority, PreparationRequest(routes=((refs(authority, "m")[0], NORMAL),), mutation=Mutation.IN_PLACE)
     )
-    assert isinstance(result, Rejected) and "withdrawal comes with the second pass of section 15" in str(result)
+    assert isinstance(result, Rejected) and "@m has a lease out, which in-place work waits for" in str(result)
+    assert NORMAL in authority.section.at("m").routes, "nothing was withdrawn"
+    lease.release()
+    attempt = in_place(authority, "m")
+    attempt.publish(PreparationResult(attempt.attempt.reference, prepared_routes(attempt)))
+
+
+def test_only_an_in_place_attempt_withdraws() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    result = authority.submit((Withdrawal(refs(authority, "m")),))
+    assert isinstance(result, Rejected) and "only an in-place attempt withdraws guarantees" in str(result)
 
 
 def test_in_place_work_on_a_participant_leased_while_it_ran_never_publishes() -> None:
@@ -353,3 +424,88 @@ def test_a_route_setup_claiming_a_name_the_prepared_form_records_with_other_code
     attempt = derived(authority, PreparationRequest(routes=((m, NORMAL),), recorded=recorded))
     result = attempt.publish(PreparationResult(attempt.attempt.reference, (PreparedRoute(m, NORMAL, "x", Recorded()),)))
     assert isinstance(result, Rejected) and "@test.mode is claimed by setups with different code" in str(result)
+
+
+def test_a_lease_taken_between_registering_in_place_work_and_withdrawing_refuses_the_withdrawal() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    attempt = authority.generations.attempt(authority.obligations.revision, Mutation.IN_PLACE)
+    (m,) = refs(authority, "m")
+    assert authority.begin_in_place(attempt.reference, (m,)) == ()
+    (lease,) = authority.lease([Use("m", AccessMode.PROTECTED_CURRENT, VersionSelection.CURRENT_AT_START)])
+    lease.release()
+    result = authority.submit((Withdrawal((m,)),), attempt)
+    assert isinstance(result, Rejected) and "@m was leased while in-place work on it ran" in str(result)
+    authority.end_in_place(attempt.reference)
+
+
+def test_a_withdrawal_publishes_alone_and_only_over_what_the_attempt_registered() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    attempt = authority.generations.attempt(authority.obligations.revision, Mutation.IN_PLACE)
+    m, k = refs(authority, "m", "k")
+    assert authority.begin_in_place(attempt.reference, (m,)) == ()
+    result = authority.submit((Withdrawal((k,)),), attempt)
+    assert isinstance(result, Rejected) and "@k is not registered for this attempt's in-place work" in str(result)
+    participant = authority.section.at("m")
+    assert participant.binding is not None
+    rebinding = RouteRebinding(m, NORMAL, "callable", 1, Prepared(attempt.reference, attempt.basis, participant.binding.revision))
+    result = authority.submit((Withdrawal((m,)), rebinding), attempt)
+    assert isinstance(result, Rejected) and "a withdrawal publishes alone" in str(result)
+    authority.end_in_place(attempt.reference)
+
+
+def test_an_in_place_attempt_takes_over_what_an_ended_one_left_withdrawn() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    failed = in_place(authority, "m")
+    failed.publish(PreparationResult(failed.attempt.reference, failures=("the work failed",)))
+    recovery = in_place(authority, "m")
+    assert authority.section.at("m").withdrawn_by == recovery.attempt.reference, "the new attempt withdrew it under its own identity"
+    assert isinstance(recovery.publish(PreparationResult(recovery.attempt.reference, prepared_routes(recovery))), Published)
+    assert authority.section.at("m").withdrawn_by is None and authority.readiness(CORE_EXECUTION) == ()
+
+
+def test_an_attempt_whose_withdrawal_another_publication_followed_is_stale_and_names_what_stays_withdrawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    submit = authority.submit
+
+    def submit_then_another_publication(transitions, attempt=None):
+        result = submit(transitions, attempt)
+        assert isinstance(submit((), authority.attempt()), Published)
+        return result
+
+    monkeypatch.setattr(authority, "submit", submit_then_another_publication)
+    result = PreparationAttempt.derive(
+        authority, PreparationRequest(routes=((refs(authority, "m")[0], NORMAL),), mutation=Mutation.IN_PLACE)
+    )
+    monkeypatch.undo()
+    assert isinstance(result, Rejected) and result.stale
+    assert "derive it again" in str(result) and "@m stays withdrawn by attempt" in str(result)
+    assert in_place(authority, "m").attempt.mutation == Mutation.IN_PLACE, "the stale attempt's registration ended"
+
+
+def test_an_abandoned_attempt_says_what_stays_withdrawn_and_lets_another_take_over() -> None:
+    authority = materialized()
+    routed_by_preparation(authority)
+    attempt = in_place(authority, "m")
+    (remains,) = attempt.abandon()
+    assert "@m stays withdrawn by attempt" in remains
+    assert in_place(authority, "m").withdrew == refs(authority, "m")
+
+
+def test_a_run_never_executes_on_a_generation_a_publication_replaced_and_the_guard_ends_with_it() -> None:
+    authority = materialized()
+    generations = authority.generations
+    realized = generations.current.number
+    routed_by_preparation(authority)
+    with pytest.raises(Stale, match=f"realized on generation {realized}"), generations.executing(realized):
+        pass
+    with pytest.raises(RuntimeError, match="the run failed"), generations.executing(generations.current.number):
+        result = authority.submit((), authority.attempt())
+        assert isinstance(result, Rejected) and "a run is executing" in str(result)
+        raise RuntimeError("the run failed")
+    assert isinstance(authority.submit((), authority.attempt()), Published), "the guard ends when the run does, however it ends"

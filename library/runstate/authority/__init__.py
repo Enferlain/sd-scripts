@@ -5,6 +5,7 @@ from library.runstate.authority.materialization import MaterializationAttempt
 from library.runstate.authority.records import NORMAL, Binding, Lifecycle, Participant, ParticipantRef, Route, View
 from library.runstate.authority.section import AUTHORITY, AuthoritySection
 from library.runstate.authority.transitions import (
+    BoundStateReplacement,
     Declaration,
     Materialization,
     Materialized,
@@ -15,6 +16,7 @@ from library.runstate.authority.transitions import (
     Supplied,
     Transition,
     TransitionKind,
+    Withdrawal,
 )
 
 __all__ = [
@@ -23,6 +25,7 @@ __all__ = [
     "AuthorityLease",
     "AuthoritySection",
     "Binding",
+    "BoundStateReplacement",
     "Declaration",
     "Lifecycle",
     "Materialization",
@@ -41,4 +44,5 @@ __all__ = [
     "TransitionKind",
     "Unavailable",
     "View",
+    "Withdrawal",
 ]

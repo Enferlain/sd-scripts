@@ -14,7 +14,7 @@ from types import MappingProxyType
 from library.iro.accepted import DeclaredParticipant
 from library.iro.evidence import CodeEvidence
 from library.iro.seams import CallSetup, HeldSetup
-from library.runstate.owners import Dependencies, Evidence, Reference
+from library.runstate.owners import AttemptRef, Dependencies, Evidence, Reference
 
 NORMAL = "normal"
 """The route an access goes through unless it names another (D16)."""
@@ -86,6 +86,10 @@ class Participant:
 
     ``address`` locates its declaration in the accepted strategy; it never
     establishes identity. A state-only participant may have no route.
+    ``withdrawn_by`` names the in-place attempt that withdrew its routes,
+    views and leases before changing it in place (D8): no lease is granted
+    and no other attempt prepares it while that attempt runs, and if the
+    attempt fails it stays withdrawn until a preparation re-establishes it.
     """
 
     reference: ParticipantRef
@@ -95,6 +99,7 @@ class Participant:
     binding: Binding | None = None
     routes: Mapping[str, Route] = field(default_factory=lambda: MappingProxyType({}))
     views: Mapping[str, View] = field(default_factory=lambda: MappingProxyType({}))
+    withdrawn_by: AttemptRef | None = None
 
 
 __all__ = ["NORMAL", "Binding", "Lifecycle", "Participant", "ParticipantRef", "Route", "View"]

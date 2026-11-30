@@ -85,8 +85,9 @@ def prepare_training(
         return attempt
     try:
         return _prepare(attempt, optimization, requested, preparations, setups)
-    except BaseException:
-        authority.end_in_place(attempt.attempt.reference)  # the attempt will never publish
+    except BaseException as failed:
+        for remains in attempt.abandon():  # the attempt will never publish; say what it leaves withdrawn
+            failed.add_note(remains)
         raise
 
 
