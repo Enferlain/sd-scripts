@@ -88,7 +88,7 @@ process-local objects), **renew** (a new identity, by design) or
 | Holds | Recorded | Restoration |
 | --- | --- | --- |
 | Run identity, accepted strategy identity, obligation revision, current stage | As they are | Preserve |
-| Every participant and relationship reference, lifecycle, retired references, lineage | As they are | Preserve; minting continues past the restored serials (`owners.py`) |
+| Every participant and relationship reference, lifecycle, retired references, lineage | As they are | Preserve; no reference is ever reused, including one the abandoned continuation minted after the cut (Q5) |
 | `@unet`'s binding: bf16 weights on the device | A snapshot read of its whole state as its component lists it, copied by the runtime on the device's stream (D15; `sd-scripts-syv.58`), with a digest of that state: every parameter and persistent buffer by name, dtype, shape and value | Restore into a new object |
 | The frozen encoders' bindings | The source each re-materializes from (released checkpoint, materializer and its settings, with their evidence) and a digest of the loaded state as for `@unet`, instead of the state itself (D19, "The authority's part of a cut") | Restore by re-materializing; the digest must match |
 | Each binding's revision and each participant's numeric version | As they are | Preserve, once the contents are shown equal (Q1) |
@@ -204,20 +204,25 @@ same (G4.4).
 1. **Re-check the saved strategy at launch** (`tasks.md` 24.1): the same
    accepted run, and code evidence equal to the cut's. Restoring under changed
    code is 24.5's topic; until then a difference refuses the restoration.
-2. **Restore the authority's cut state**: the run identity and every
+2. **Check eligibility** against the run's durable record of what was
+   published after the cut (Q5). An established retirement of a participant
+   the cut holds live makes this continuation unavailable; a record too
+   incomplete to tell is reported as uncertain, never read as "nothing
+   happened". Start a new continuation for everything restoration issues.
+3. **Restore the authority's cut state**: the run identity and every
    reference, lifecycle and lineage. Re-materialize the frozen encoders from
    their recorded sources and compare digests. Restore `@unet`'s contents.
    Restore binding revisions and numeric versions where the digests match (Q1).
-3. **Prepare as usual** (D19): routes, coverage, realizations and the storage
+4. **Prepare as usual** (D19): routes, coverage, realizations and the storage
    identity check run again on the new objects, and publish.
-4. **Restore the unit**: re-resolve members, check correspondence by name,
+5. **Restore the unit**: re-resolve members, check correspondence by name,
    build the optimizer on the final members, load its state, restore progress
    and the schedule.
-5. **Restore the random states** into the device adapters, each under its
+6. **Restore the random states** into the device adapters, each under its
    activity's name.
-6. **Restore the producer and the stream**: the traversal position, the saved
+7. **Restore the producer and the stream**: the traversal position, the saved
    ready items in order, the ordinals.
-7. **Check readiness and renew the executable run**: a new session, the same
+8. **Check readiness and renew the executable run**: a new session, the same
    references and versions. Re-issue recorded requests. Resume the training
    repeat at its next iteration.
 
@@ -251,9 +256,11 @@ When a digest differs, the state is not the cut's: restoration is
 incomplete for that participant and is reported so, never treated as a
 replacement.
 
-Numeric versions after the cut's are not reused in a way that confuses
-anything: the original run's continuation past the cut, if it ran, belongs
-to another execution session, and every fact names its session.
+Preserving the cut's versions does not settle the versions issued after
+it. A resumed run almost always restores a cut the old run had already
+passed, and naming the session in facts does not cover values that outlive
+their session, such as a product saved at step 120 carrying `@unet`'s
+version 120. Q5 settles it.
 
 ### Q2. May a declared boundary fall inside a window?
 
@@ -312,13 +319,64 @@ though they do not change until 27.1: the obligation revision, the stage,
 retired references, relationship states and lineage. Nothing else in the
 cut's shape depends on amendments.
 
+### Q5. What happens to identities after the cut?
+
+Restoring a cut the run had already passed creates a second history from
+that point. The old one may be partly or wholly unknown after a crash, and
+restoring again later creates a third.
+
+```text
+original:   ... 95 ── 100 ── 110 ── 120        (abandoned after the crash)
+                       │
+restored:              └──── 110' ── 120'      (same run, its own continuation)
+```
+
+**Eligibility** is an existing rule (design G4.4, "Earlier capture versus
+later restore eligibility"; `run-participant-state`, "Earlier snapshot
+predates an established retirement"). If a governed change after the cut is
+established to have retired a participant the cut holds live, restoring the
+cut cannot make it live again; a new session does not override that, and a
+successor at the same address does not stand in for it. The continuation is
+reported unavailable, and a later eligible cut may be used. Where the run's
+durable record after the cut is incomplete, eligibility is reported
+uncertain, not assumed.
+
+**Identities.** **Proposed and written to D19 ("Identities across
+restoration"):** each identity is sorted by its lifetime and use.
+
+| Kind | Examples | Across restoration |
+| --- | --- | --- |
+| Content-derived | Strategy and obligation revisions, code evidence, state digests | The same for the same content; cannot collide |
+| Allocated, surviving, compared | References; numeric versions; binding and relationship revisions; units' versions; stream ordinals; request and claim identities | Carry their continuation and compare by ancestry |
+| Process-local | Generation numbers; section revisions used as dependencies; preparation attempts and bases; route revisions; admission state | Renewed with the session; never compared across sessions, never recorded durably |
+
+Comparison by ancestry:
+
+| Comparison | Result |
+| --- | --- |
+| The same version, issued once | Equal |
+| An earlier version on the current ancestry (at or before each divergence) | Comparable, as now |
+| A version issued in an abandoned continuation after the divergence | Incomparable: admission gives it its explicit disposition under every policy, `bounded_lag` included, however close its ordinal |
+| A different incarnation or binding lineage | Incomparable, as now |
+
+A continuation names its parent and the point it diverged at, so repeated
+restorations form a tree. A run never restored has one continuation, and
+everything compares as it does now.
+
+**References after a crash.** Minting past "every serial issued" has the
+same problem as versions: after a crash the highest serial may be unknown.
+Either a durable high-water mark is written before serials are issued, or
+each minted reference carries its continuation. Section 24 chooses with the
+cut protocol. Until then no reference is minted after a run's seed (no
+successor can be declared before `tasks.md` 27.1), so none can be reused.
+
 ## 6. What this asks of each section
 
 | Section | Asks |
 | --- | --- |
-| 15 | The authority's cut state with every field in section 3, including stage, obligation revision, retired references, relationship states and lineage; digests of each participant's whole state; restoring binding revisions and numeric versions after digest checks; minting past restored serials; incomplete restoration as a reported result |
+| 15 | The authority's cut state with every field in section 3, including stage, obligation revision, retired references, relationship states and lineage; digests of each participant's whole state; the continuation in `Version` and the other allocated identities that survive restoration, compared by ancestry (Q5); restoring binding revisions and numeric versions after digest checks; minting past restored serials; incomplete restoration as a reported result |
 | 16 | The unit's cut state (section 3), with an open window's fields from the start; restoring the optimizer onto re-resolved members after the correspondence check; backend coordination's cut state, empty for a single process apart from re-applied device settings |
 | 18 | The producer's cut state (position, item boundary C3); saving ready items with provenance; settling the late check before a cut as before a save (C7) |
 | 23 | Requests in C6's three states: re-issued under their identity if not started, recorded if finished, and in progress only where the handler declares how its effects are replayed or reconciled; a snapshot handler's reserved snapshot captured or settled before the cut |
-| 24 | The `cut` word and protocol checking C1–C9, at boundaries between iterations and inside windows; restoration in section 4's order; the runtime's contribution: random states per activity, the repeat's iteration count, request and claim identities, stream ordinals |
+| 24 | The `cut` word and protocol checking C1–C9, at boundaries between iterations and inside windows; the eligibility check against the run's durable record, reporting uncertainty; a new continuation per restoration; how references are never reused after a crash (Q5); restoration in section 4's order; the runtime's contribution: random states per activity, the repeat's iteration count, request and claim identities, stream ordinals |
 | 29 | Inventory item: producers that overlap need random draws that do not depend on the schedule (Q3 c) |

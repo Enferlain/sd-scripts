@@ -5097,8 +5097,8 @@ run-state layer (D15).
 
 | Type | What it is |
 | --- | --- |
-| Reference | One incarnation of something an owner manages, as an opaque value made of the run identity, a kind and a serial number. Only its owner creates one, by minting it or by restoring it from a cut; other code only compares references, and none is ever reused. The authority mints the run identity when the accepted run seeds it (D17), and mints `ParticipantRef` and `RelationshipRef`; Trainer optimization mints `UnitRef` (D20). Cuts and facts store a reference as a string of its three parts and parse it back exactly. |
-| `Version` | Which state a use saw: a reference, the revision of what is bound and a numeric version. Snapshot reads return it, produced items carry it as provenance, and stream admission policies compare it with the current version (D16). At the owner seam, the reference's serial number is the version's incarnation, the binding revision its version lineage and the numeric version its ordinal, with the resource's name as owner. The numeric version is never reused within an incarnation. Versions from different incarnations, or from either side of a bound-state replacement, are therefore incomparable, and admission gives them its explicit disposition instead of comparing them (D14). The version lineage is unrelated to a participant's lineage, which records succession (below). |
+| Reference | One incarnation of something an owner manages, as an opaque value made of the run identity, a kind and a serial number. Only its owner creates one, by minting it or by restoring it from a cut; other code only compares references, and none is ever reused, across restorations too (Identities across restoration, below). The authority mints the run identity when the accepted run seeds it (D17), and mints `ParticipantRef` and `RelationshipRef`; Trainer optimization mints `UnitRef` (D20). Cuts and facts store a reference as a string of its three parts and parse it back exactly. |
+| `Version` | Which state a use saw: a reference, the revision of what is bound and a numeric version. Snapshot reads return it, produced items carry it as provenance, and stream admission policies compare it with the current version (D16). At the owner seam, the reference's serial number is the version's incarnation, the binding revision its version lineage and the numeric version its ordinal, with the resource's name as owner. The numeric version is never reused within an incarnation: a version also names the continuation it was issued in, so a restored run's new versions never equal those of a continuation it abandoned (Identities across restoration, below). Versions from different incarnations, or from either side of a bound-state replacement, are therefore incomparable, and admission gives them its explicit disposition instead of comparing them (D14). The version lineage is unrelated to a participant's lineage, which records succession (below). |
 | `Dependencies` | What a projection or prepared realization relies on. The default is its whole source section; an exact set of revisions is the narrower alternative (D6). |
 | Evidence | A typed value, one kind per obligation kind, declared beside the evaluator that judges it (D18). Each value records the attempt that produced it and the revisions it was produced under. A producer's own claim, or a Boolean, is never evidence. |
 | Attempt | A governed job's identity, its basis (the revisions it started from) and whether it replaces state or mutates it in place. Its result is bound to it. `MaterializationAttempt` and `PreparationAttempt` are the two kinds. |
@@ -5349,6 +5349,50 @@ references, then prepares and publishes as usual. Missing facts leave
 restoration incomplete, and it never becomes a new run
 (`run-participant-state`, G4.4).
 
+Restoration first checks that the cut may still continue. Once a governed
+change after the cut is established to have retired a participant the cut
+holds live, the cut cannot make it live again: a new session does not
+override the retirement, a successor at the same address does not stand in
+for it, and that continuation is reported unavailable, though a later
+eligible cut may be used (G4.4, "Earlier capture versus later restore
+eligibility"). The authority reads the run's durable record of what was
+published after the cut; where that record is incomplete and eligibility
+cannot be established, it reports the uncertainty and never assumes that
+nothing happened.
+
+#### Identities across restoration
+
+A restored run may continue from a cut the run had already passed, so its
+new history diverges from one that may already exist, partly or wholly
+unknown after a crash. Every identity is sorted by its lifetime and what it
+is used for, not by its name:
+
+- **Content-derived** identities, such as the strategy's and obligations'
+  revisions, code evidence and the digests of participants' state, are the
+  same for the same content and cannot collide.
+- **Allocated identities that survive restoration and are compared** for
+  equality, freshness or provenance carry the continuation they were issued
+  in: references, numeric versions, binding and relationship revisions,
+  units' versions, stream item ordinals, and request and claim identities.
+  A continuation names its parent and the point it diverged at, so repeated
+  restorations form a tree. Two identities issued in the same continuation,
+  or both at or before a divergence on the current ancestry, compare as
+  before; one issued in an abandoned continuation after the divergence is
+  incomparable with the current history, and admission gives it its explicit
+  disposition under every policy, `bounded_lag` as well as `exact_current`,
+  however close its ordinal. A run never restored has one continuation, and
+  its identities compare exactly as they do now.
+- **Process-local** identities, such as generation numbers, section
+  revisions used as dependencies, preparation attempts and their bases,
+  route revisions and admission state, are renewed with the execution
+  session and never compared across sessions; nothing durable may record
+  one.
+
+That no reference is ever reused after a crash needs either a durable
+high-water mark of the serials issued or the continuation in each minted
+reference; section 24 chooses with the cut protocol. Until then no
+reference is minted after a run's seed, so none can be reused.
+
 #### Checking the run-state rules
 
 | Settled rule | Where the types enforce it |
@@ -5370,6 +5414,8 @@ restoration incomplete, and it never becomes a new run
 | Destructive work withdraws guarantees first, and older candidates cannot restore them (D8) | The withdrawal transition, and results bound to their attempt's basis |
 | Inseparable groups are prepared whole and evicted together (D8) | Training's contribution to a preparation request covers every overlapped group; retiring a member withdraws the whole group |
 | Exact restoration keeps identities, and missing facts leave it incomplete (`run-participant-state`) | The authority's cut state; restoration re-materializes under the same references |
+| A retired incarnation never becomes live again (D6, G4.4) | Restoration checks the run's durable record after the cut, refuses a cut whose live participants were retired since, and reports eligibility it cannot establish |
+| No identity is reused, across restorations too (D6, D19) | Allocated identities that survive restoration carry their continuation, compared by ancestry |
 | One identity per state (D6) | The device adapter's storage identity in materialization evidence; the authority sorts reachable storage into own, reached through a declared relationship, or an undeclared alias, refuses aliases and overlapping own storage, and names the declared ways to share state |
 | An access covers what acts inside the route it uses, and results record what they read (D16) | The authority grants a lease with the prepared route's coverage at its versions; the runtime protects all of it as one admission and records the versions as provenance; verification checks conflicts against the declared bound |
 | A run makes only the changes its strategy declares (D17) | While a run executes, the authority publishes only what the arrangement declares (declared transitions and refresh rules), and only through the runtime's `transition` path |
